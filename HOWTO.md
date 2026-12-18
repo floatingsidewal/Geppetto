@@ -305,7 +305,7 @@ python3 scripts/convert.py photo.png --format stl --out results/
 python3 scripts/convert.py ~/photos/ --format stl --out results/
 
 # against a remote server
-python3 scripts/convert.py photo.png --url http://spark.home.lan:8080 --out results/
+python3 scripts/convert.py photo.png --url http://gpu-host.example.lan:8080 --out results/
 ```
 
 Useful flags:
