@@ -609,7 +609,7 @@ Geppetto/
 │   └── geppetto.py            # stdlib-only script the skill runs; starts the server itself
 ├── tests/                     # pytest, run inside the image (scripts/test.sh)
 ├── HOWTO.md                   # build, install and use — the practical guide
-├── docs/                      # README artwork; LICENSES-MODELS.md (licence register)
+├── docs/                      # README artwork; LICENSES-MODELS.md (licence register); release.md (change log)
 ├── inputs/                    # drop source images here (gitignored)
 └── outputs/                   # job artifacts (gitignored)
 ```
