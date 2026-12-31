@@ -19,7 +19,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from schemas import GenerateParams, Health, Job, JobCreated, JobStatus
-from worker import MODEL_ID, OUTPUT_DIR, engine
+from worker import MODEL_ID, OUTPUT_DIR, JobRunning, engine
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
@@ -62,6 +62,8 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    # The web UI reads Date to show elapsed times by the server's clock.
+    expose_headers=["Date"],
 )
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -207,7 +209,8 @@ async def generate(
     return JobCreated(
         job_id=job_id,
         status=job.status,
-        queue_position=job.queue_position or 0,
+        # The worker may have taken the job already; it was first in line.
+        queue_position=job.queue_position or 1,
         poll=f"/v1/jobs/{job_id}",
     )
 
@@ -227,7 +230,12 @@ def get_job(job_id: str) -> Job:
 
 @app.delete("/v1/jobs/{job_id}")
 def delete_job(job_id: str) -> JSONResponse:
-    if not engine.forget(job_id):
+    """Delete a job and its files. Cancels a job that is still queued."""
+    try:
+        found = engine.forget(job_id)
+    except JobRunning as exc:
+        raise HTTPException(409, "This job is running; it cannot be deleted until it ends.") from exc
+    if not found:
         raise HTTPException(404, "No such job.")
     return JSONResponse({"deleted": job_id})
 

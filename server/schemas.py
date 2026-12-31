@@ -149,7 +149,22 @@ class Job(BaseModel):
     started_at: str | None = None
     finished_at: str | None = None
 
-    queue_position: int | None = None
+    queue_position: int | None = Field(
+        None, description="Place in line while queued (1 = next to run); null otherwise."
+    )
+    stage: str | None = Field(
+        None,
+        description=(
+            "What a running job is doing now: one of `STAGES` in worker.py "
+            "(prepare, condition, structure, shape, texture, decode, mesh, "
+            "unwrap, bake, write, preview). Null when not running."
+        ),
+    )
+    stage_started_at: str | None = None
+    stage_timings: dict[str, float] = Field(
+        default_factory=dict,
+        description="Seconds spent in each finished stage, in the order they ran.",
+    )
     timings: dict[str, float] = Field(default_factory=dict)
     peak_vram_gb: float | None = None
     face_count: int | None = None

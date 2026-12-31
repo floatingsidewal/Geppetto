@@ -20,7 +20,7 @@ vectorised barycentric tests.
 
 from __future__ import annotations
 
-from typing import Dict, Union
+from typing import Callable, Dict, Optional, Union
 
 import numpy as np
 import torch
@@ -135,8 +135,11 @@ def to_glb(
     mesh_cluster_global_iterations=1,
     mesh_cluster_smooth_strength=1,
     verbose: bool = False,
+    on_stage: Optional[Callable[[str], None]] = None,
 ):
-    """Same signature and result as `o_voxel.postprocess.to_glb`."""
+    """Same signature and result as `o_voxel.postprocess.to_glb`, plus
+    `on_stage`, which is called with "unwrap" and then "bake" as each begins
+    (the caller knows when the first step, the mesh clean-up, starts)."""
     import cv2
     import cumesh
     import trimesh
@@ -206,6 +209,8 @@ def to_glb(
         mesh.simplify(decimation_target, verbose=verbose)
 
     # --- UV unwrap (CuMesh / xatlas, unchanged from upstream) ---
+    if on_stage:
+        on_stage("unwrap")
     out_vertices, out_faces, out_uvs, out_vmaps = mesh.uv_unwrap(
         compute_charts_kwargs={
             "threshold_cone_half_angle_rad": mesh_cluster_threshold_cone_half_angle_rad,
@@ -224,6 +229,8 @@ def to_glb(
     out_normals = mesh.read_vertex_normals()[out_vmaps]
 
     # --- Texture bake: the only change from upstream ---
+    if on_stage:
+        on_stage("bake")
     face_id, bary = rasterize_uv(out_uvs, out_faces, texture_size)
     mask = face_id >= 0
     fid = face_id[mask]

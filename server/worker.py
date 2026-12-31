@@ -41,6 +41,23 @@ NVDIFFRAST_VERTEX_LIMIT = 16_777_216
 
 EXPORT_BACKENDS = ("open", "nvdiffrast")
 
+# The stages a job reports in `Job.stage`, in the order they run. The first six
+# are steps of upstream's `pipeline.run`, named by the method that does each;
+# the rest are the export. Sampling and decoding run on the GPU. Of the export,
+# remeshing, simplification and the texture bake are GPU work, while the UV
+# unwrap (xatlas), seam inpainting (OpenCV) and file encoding are CPU-only.
+PIPELINE_STAGES = {
+    "preprocess_image": "prepare",
+    "get_cond": "condition",
+    "sample_sparse_structure": "structure",
+    "sample_shape_slat": "shape",
+    "sample_shape_slat_cascade": "shape",
+    "sample_tex_slat": "texture",
+    "decode_latent": "decode",
+}
+STAGES = ("prepare", "condition", "structure", "shape", "texture", "decode",
+          "mesh", "unwrap", "bake", "write", "preview")
+
 
 def default_export_backend() -> str:
     value = os.environ.get("GEPPETTO_EXPORT_BACKEND", "open").strip().lower()
@@ -52,6 +69,14 @@ def default_export_backend() -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class JobRunning(Exception):
+    """The job is on the GPU now and cannot be dropped."""
+
+
+class NoShapeFound(RuntimeError):
+    """The model placed nothing in the volume for this picture."""
 
 
 class Engine:
@@ -67,6 +92,8 @@ class Engine:
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
         self._queue: "queue.Queue[str]" = queue.Queue()
+        self._pending: list[str] = []  # queued job ids, next to run first
+        self._stage_t0 = 0.0
         self._running_job: str | None = None
         self._completed = 0
         self._failed = 0
@@ -132,10 +159,11 @@ class Engine:
             params=params,
             source_filename=source_filename,
             created_at=_now(),
-            queue_position=self._queue.qsize() + 1,
         )
         with self._lock:
             self._jobs[job_id] = job
+            self._pending.append(job_id)
+            self._renumber()
         self._persist(job)
         self._queue.put(job_id)
         return job
@@ -149,9 +177,22 @@ class Engine:
             jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
         return jobs[:limit]
 
+    def _renumber(self) -> None:
+        """Refresh `queue_position` of every queued job. Call with the lock held."""
+        for i, job_id in enumerate(self._pending):
+            self._jobs[job_id].queue_position = i + 1
+
     def forget(self, job_id: str) -> bool:
+        """Drop a job and its files. A queued job is cancelled by this: the
+        worker skips ids it can no longer find. Raises `JobRunning` for the job
+        that is on the GPU, whose files are still being written."""
         with self._lock:
+            if job_id == self._running_job:
+                raise JobRunning(job_id)
             job = self._jobs.pop(job_id, None)
+            if job_id in self._pending:
+                self._pending.remove(job_id)
+                self._renumber()
         if job is None:
             return False
         import shutil
@@ -167,7 +208,7 @@ class Engine:
             matting.MATTING_MODELS[m] for m in matting_loaded if m in matting.NONCOMMERCIAL_MATTING
         ]
         return {
-            "queue_depth": self._queue.qsize(),
+            "queue_depth": len(self._pending),
             "running_job": self._running_job,
             "jobs_completed": self._completed,
             "jobs_failed": self._failed,
@@ -195,6 +236,8 @@ class Engine:
                 if job.status in (JobStatus.queued, JobStatus.running):
                     job.status = JobStatus.failed
                     job.error = "Service restarted while this job was in flight."
+                    job.queue_position = None
+                    job.stage = job.stage_started_at = None
                 self._jobs[job.id] = job
             except Exception:  # noqa: BLE001
                 continue
@@ -210,13 +253,23 @@ class Engine:
             except queue.Empty:
                 continue
 
-            job = self.get(job_id)
-            if job is None:
+            if self.get(job_id) is None:  # cancelled while queued
                 continue
 
             # Jobs may be queued before the model finishes loading; hold here.
             while not self.loaded.is_set() and self.load_error is None:
                 time.sleep(2.0)
+            # Claim the job under the lock, so a cancel either lands before
+            # this (and the job is skipped) or is refused as running.
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is None:
+                    continue
+                self._pending.remove(job_id)
+                job.queue_position = None
+                self._renumber()
+                if self.load_error is None:
+                    self._running_job = job_id
             if self.load_error is not None:
                 job.status = JobStatus.failed
                 job.error = f"Model failed to load: {self.load_error}"
@@ -225,7 +278,6 @@ class Engine:
                 self._persist(job)
                 continue
 
-            self._running_job = job_id
             try:
                 self._run(job)
                 job.status = JobStatus.completed
@@ -236,10 +288,52 @@ class Engine:
                 self._failed += 1
                 log.error("Job %s failed: %s\n%s", job_id, exc, traceback.format_exc())
             finally:
+                self._set_stage(job, None)
                 job.finished_at = _now()
-                job.queue_position = None
-                self._running_job = None
                 self._persist(job)
+                self._running_job = None
+
+    def _set_stage(self, job: Job, stage: str | None) -> None:
+        """Close the stage the job was in and open `stage` (None: not running)."""
+        now = time.monotonic()
+        if job.stage is not None:
+            spent = job.stage_timings.get(job.stage, 0.0) + now - self._stage_t0
+            job.stage_timings[job.stage] = round(spent, 2)
+        self._stage_t0 = now
+        job.stage = stage
+        job.stage_started_at = _now() if stage else None
+        if stage:
+            log.info("Job %s: %s", job.id, stage)
+
+    def _report_pipeline_stages(self, job: Job):
+        """Make `pipeline.run` report each step it enters, until the returned
+        function is called. Upstream has no progress hook, so its step methods
+        are shadowed on the instance for the length of one run."""
+        pipeline = self.pipeline
+
+        def shadow(method, stage):
+            def wrapper(*args, **kwargs):
+                self._set_stage(job, stage)
+                result = method(*args, **kwargs)
+                # An empty structure otherwise surfaces one step later, as a
+                # torch error about max() of an empty tensor.
+                if stage == "structure" and len(result) == 0:
+                    raise NoShapeFound(
+                        "the model found no object in this picture. Use a picture of one "
+                        "clear subject, or cut the subject out of its background first."
+                    )
+                return result
+            return wrapper
+
+        names = [n for n in PIPELINE_STAGES if callable(getattr(pipeline, n, None))]
+        for name in names:
+            setattr(pipeline, name, shadow(getattr(pipeline, name), PIPELINE_STAGES[name]))
+
+        def restore() -> None:
+            for name in names:
+                pipeline.__dict__.pop(name, None)
+
+        return restore
 
     def _run(self, job: Job) -> None:
         import torch
@@ -268,14 +362,19 @@ class Engine:
 
         # --- Generation ---
         t0 = time.time()
-        outputs = self.pipeline.run(
-            image,
-            seed=job.effective_seed,
-            preprocess_image=p.preprocess_image,
-            pipeline_type=p.pipeline_type,
-            max_num_tokens=p.max_num_tokens,
-            **p.sampler_kwargs(),
-        )
+        self._set_stage(job, "prepare")
+        restore = self._report_pipeline_stages(job)
+        try:
+            outputs = self.pipeline.run(
+                image,
+                seed=job.effective_seed,
+                preprocess_image=p.preprocess_image,
+                pipeline_type=p.pipeline_type,
+                max_num_tokens=p.max_num_tokens,
+                **p.sampler_kwargs(),
+            )
+        finally:
+            restore()
         mesh = outputs[0]
         job.timings["generate"] = round(time.time() - t0, 2)
         used = getattr(rembg, "last_used", None)
@@ -286,9 +385,16 @@ class Engine:
 
         # --- Export ---
         t0 = time.time()
+        self._set_stage(job, "mesh")
         if backend == "open":
+            import functools
+
             from open_export import to_glb
+
+            to_glb = functools.partial(to_glb, on_stage=lambda s: self._set_stage(job, s))
         else:
+            # Upstream's exporter reports nothing: its unwrap and bake are
+            # counted under "mesh".
             from o_voxel.postprocess import to_glb
 
             job.noncommercial_components.append("nvdiffrast (texture bake)")
@@ -309,6 +415,7 @@ class Engine:
             remesh_project=0,
             verbose=False,
         )
+        self._set_stage(job, "write")
         glb_path = workdir / "asset.glb"
         glb.export(str(glb_path), extension_webp=True)
         job.timings["export"] = round(time.time() - t0, 2)
@@ -339,6 +446,7 @@ class Engine:
             else:
                 # Recorded before the attempt: a failed render still ran it.
                 job.noncommercial_components.append("nvdiffrast + nvdiffrec (preview render)")
+                self._set_stage(job, "preview")
                 try:
                     t0 = time.time()
                     import imageio
