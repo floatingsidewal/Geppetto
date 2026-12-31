@@ -440,6 +440,7 @@ Then, from the agent, in any directory:
 | Command | What happens |
 |---|---|
 | `/geppetto up` | Starts the server if it is not running, waits for the model, opens the web UI |
+| `/geppetto status` | Says what the server is doing: the running job's stage, the queue, the last finished jobs |
 | `/geppetto process photo.webp` | Writes `photo.stl` beside the image |
 | `/geppetto process all [dir]` | The same for every image in `dir` (default: the current directory) |
 
@@ -458,6 +459,9 @@ Things worth knowing:
   [mirrored networking](#windows--wsl2-only-two-settings-that-matter) setting is for.
 - `--format glb` (repeatable, alongside `stl`, `obj`, `ply`) and `--resolution 512|1024|1536` are
   there when the defaults — STL at 1024³ — are not what you want.
+- **`process` prints each stage as it starts**, and `status` shows the same for whatever is running,
+  whoever submitted it. Ask it first when a job looks stuck: the GPU sits idle during the UV unwrap,
+  which is CPU-only.
 - Set `GEPPETTO_URL` if the server is on another machine. The script will use it but cannot start it.
 
 The script is also a perfectly good command on its own:

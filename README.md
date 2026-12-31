@@ -412,6 +412,11 @@ curl -s localhost:8080/v1/jobs/a1b2c3d4e5f6 | python3 -m json.tool
 curl -o chair.glb localhost:8080/v1/jobs/a1b2c3d4e5f6/asset.glb
 ```
 
+While a job is queued it reports `queue_position` (1 is next to run), and while it runs it reports
+`stage`: `prepare`, `condition`, `structure`, `shape`, `texture`, `decode`, then the export's `mesh`,
+`unwrap`, `bake` and `write`, and `preview` if one was asked for. The web UI at `/app` lists every job
+with its stage, an estimate from earlier jobs at the same detail, and a cancel button for queued ones.
+
 A completed job reports its stage timings, the seed actually used, peak VRAM, face count and file size:
 
 ```json
@@ -420,6 +425,8 @@ A completed job reports its stage timings, the seed actually used, peak VRAM, fa
   "status": "completed",
   "effective_seed": 1837462910,
   "timings": { "generate": 52.4, "export": 9.1, "total": 61.5 },
+  "stage_timings": { "prepare": 0.8, "condition": 0.7, "structure": 4.2, "shape": 31.5, "texture": 9.9,
+                     "decode": 5.3, "mesh": 1.1, "unwrap": 5.4, "bake": 1.6, "write": 1.0 },
   "peak_vram_gb": 21.7,
   "face_count": 498231,
   "glb_bytes": 18446372,
@@ -456,7 +463,7 @@ generation pass.
 | `GET` | `/v1/jobs/{id}/asset.{stl,obj,ply}` | The mesh in another format, when `export_formats` asked for it |
 | `GET` | `/v1/jobs/{id}/preview.mp4` | Turntable render (if requested) |
 | `GET` | `/v1/jobs/{id}/input.png` | The normalized input |
-| `DELETE` | `/v1/jobs/{id}` | Delete the job and its artifacts |
+| `DELETE` | `/v1/jobs/{id}` | Delete the job and its artifacts. Cancels a queued job; refused (409) for the running one |
 
 Job records are written to `outputs/{job_id}/job.json`, so they survive a restart — anything mid-flight when the service stopped is marked failed rather than silently lost.
 

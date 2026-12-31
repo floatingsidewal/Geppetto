@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Geppetto in three commands. Standard library only.
+"""Geppetto in four commands. Standard library only.
 
     geppetto.py up                         start the server, open the web UI
+    geppetto.py status                     what the server is doing right now
     geppetto.py process FILE [FILE...]     image -> 3D model next to the image
     geppetto.py process all [DIR]          every image in DIR (default: here)
 
@@ -32,9 +33,15 @@ import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 
 URL = os.environ.get("GEPPETTO_URL", "http://localhost:8080").rstrip("/")
+# Python tries ::1 first for "localhost". Docker under WSL2 publishes the port
+# on IPv4 only and drops the IPv6 attempt without refusing it, so every request
+# would wait about 21 s for that attempt to time out before reaching 127.0.0.1.
+if urllib.parse.urlsplit(URL).hostname == "localhost":
+    URL = URL.replace("//localhost", "//127.0.0.1", 1)
 CONTAINER = "geppetto-api"
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 FORMATS = ("stl", "glb", "obj", "ply")
@@ -177,14 +184,23 @@ def convert(image: Path, formats: list[str], resolution: int) -> list[Path]:
     job_id = json.loads(http("/v1/generate", data=body, timeout=300,
                              headers={"Content-Type": ctype}))["job_id"]
 
+    # Each stage is printed once, as it starts, on the caller's progress line:
+    # "queued(2) prepare structure shape ...". A server from before stages were
+    # reported prints nothing here.
     deadline = time.time() + JOB_TIMEOUT
+    shown = None
     while True:
         job = json.loads(http(f"/v1/jobs/{job_id}", timeout=30))
         if job["status"] in ("completed", "failed"):
             break
         if time.time() > deadline:
             raise Fail(f"job {job_id} did not finish within {JOB_TIMEOUT} s")
-        time.sleep(3)
+        mark = (f"queued({job.get('queue_position') or '?'})" if job["status"] == "queued"
+                else job.get("stage"))
+        if mark and mark != shown:
+            print(mark, end=" ", flush=True)
+            shown = mark
+        time.sleep(2)
     if job["status"] != "completed":
         raise Fail(f"generation failed: {job.get('error')}")
 
@@ -268,6 +284,59 @@ def cmd_process(args) -> int:
     return 1 if failed else 0
 
 
+def _seconds_since(iso: str | None) -> float:
+    if not iso:
+        return 0.0
+    return max(0.0, (datetime.now(timezone.utc) - datetime.fromisoformat(iso)).total_seconds())
+
+
+def _span(seconds: float) -> str:
+    seconds = round(seconds)
+    return f"{seconds}s" if seconds < 60 else f"{seconds // 60}m {seconds % 60:02d}s"
+
+
+def cmd_status(args) -> int:
+    """Say what the server is doing, without starting it."""
+    h = health()
+    if h is None:
+        print(f"Geppetto is not running at {URL}. `up` starts it.")
+        return 0
+    if not h.get("model_loaded"):
+        print(f"Geppetto is starting: {h.get('load_error') or 'the model is still loading'}.")
+        return 0
+
+    jobs = json.loads(http("/v1/jobs?limit=200"))       # newest first
+    name = lambda j: f"{j.get('source_filename') or j['id']} ({j['params']['resolution']})"
+
+    def usual(job) -> str:
+        # The median of the five most recent finished jobs at the same detail.
+        totals = sorted([j["timings"]["total"] for j in jobs
+                         if j["status"] == "completed" and j.get("timings", {}).get("total")
+                         and j["params"]["resolution"] == job["params"]["resolution"]][:5])
+        if not totals:
+            return "no finished job at this detail to compare with"
+        return f"this detail usually takes {_span(totals[len(totals) // 2])}"
+
+    running = [j for j in jobs if j["status"] == "running"]
+    queued = sorted((j for j in jobs if j["status"] == "queued"), key=lambda j: j["created_at"])
+    print(f"Geppetto on {h.get('gpu_name', 'GPU')}: "
+          f"{len(running)} running, {len(queued)} queued.")
+    for j in running:
+        stage = j.get("stage")
+        where = (f"{stage} for {_span(_seconds_since(j.get('stage_started_at')))}"
+                 if stage else "working")
+        print(f"  running  {name(j)}: {where}, "
+              f"{_span(_seconds_since(j.get('started_at')))} in all; {usual(j)}")
+    for i, j in enumerate(queued, 1):
+        print(f"  queued   {name(j)}: {i} in line, {usual(j)}")
+    for j in [j for j in jobs if j["status"] in ("completed", "failed")][:args.last]:
+        if j["status"] == "completed":
+            print(f"  done     {name(j)}: took {_span(j.get('timings', {}).get('total', 0))}")
+        else:
+            print(f"  failed   {name(j)}: {j.get('error')}")
+    return 0
+
+
 def cmd_up(args) -> int:
     h = ensure_up()
     app = f"{URL}/app"
@@ -285,6 +354,11 @@ def main() -> int:
     up = sub.add_parser("up", help="start the server and open the web UI")
     up.add_argument("--no-browser", action="store_true", help="do not open a browser")
     up.set_defaults(func=cmd_up)
+
+    st = sub.add_parser("status", help="what the server is doing right now")
+    st.add_argument("--last", type=int, default=5, metavar="N",
+                    help="how many finished jobs to list (default: 5)")
+    st.set_defaults(func=cmd_status)
 
     pr = sub.add_parser("process", help="convert image(s) to 3D models")
     pr.add_argument("targets", nargs="+", metavar="FILE | all [DIR]",
